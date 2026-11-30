@@ -29,38 +29,66 @@ def pick(rec, *names):
     return ""
 
 
+class FetchError(Exception):
+    pass
+
+
+def _get(key, offset, flt=None, tries=6):
+    """單頁下載：伺服器不穩（逾時/拒絕連線/重設）時以遞增間隔重試（30、60、90…秒）。"""
+    params = dict(api_key=key, format="JSON", limit=PAGE, offset=offset)
+    if flt:
+        params["filters"] = flt
+    for i in range(tries):
+        try:
+            r = requests.get(API, params=params, timeout=180)
+            r.raise_for_status()
+            js = r.json()
+            recs = js.get("records", js) if isinstance(js, dict) else js
+            if not isinstance(recs, list):
+                raise FetchError(f"非預期回傳：{str(js)[:200]}")
+            return recs, js
+        except Exception as e:
+            print(f"offset={offset} 第 {i + 1}/{tries} 次失敗：{str(e)[:160]}", file=sys.stderr)
+            time.sleep(30 * (i + 1))
+    raise FetchError(f"offset={offset} 連續 {tries} 次失敗")
+
+
 def fetch_all(key):
-    rows, offset = [], 0
-    while True:
-        for i in range(4):
-            try:
-                r = requests.get(API, params=dict(api_key=key, format="JSON", limit=PAGE, offset=offset),
-                                 timeout=120)
-                r.raise_for_status()
-                js = r.json()
-                break
-            except Exception as e:
-                print(f"offset={offset} 第 {i + 1} 次失敗：{e}", file=sys.stderr)
-                time.sleep(15 * (i + 1))
-        else:
-            raise SystemExit("EMS_S_01 下載失敗")
-        recs = js.get("records", js) if isinstance(js, dict) else js
-        if not isinstance(recs, list):
-            raise SystemExit(f"非預期回傳：{str(js)[:300]}")
-        if offset == 0:
-            print(f"欄位：{list(recs[0].keys()) if recs else '（無資料）'}；total={js.get('total') if isinstance(js, dict) else '?'}")
-        rows += recs
-        if len(recs) < PAGE:
-            return rows
-        offset += PAGE
-        time.sleep(1)
+    """先嘗試伺服器端只取空污列管（約 2 萬筆、二十多頁）；不支援時才逐頁抓全部（約 45 萬筆）。"""
+    for flt in ("isair,EQ,Y", None):
+        rows, offset = [], 0
+        try:
+            recs, js = _get(key, 0, flt, tries=2 if flt else 6)
+        except FetchError:
+            if flt:
+                print(f"伺服器端篩選 {flt} 查詢失敗，改抓全部", file=sys.stderr)
+                continue
+            raise
+        if flt and (not recs or any(str(r.get("isair", r.get("IsAir", ""))).upper() != "Y" for r in recs[:50])):
+            print(f"伺服器端篩選 {flt} 無效，改抓全部", file=sys.stderr)
+            continue
+        print(f"篩選={flt}；欄位：{list(recs[0].keys()) if recs else '（無資料）'}；"
+              f"total={js.get('total') if isinstance(js, dict) else '?'}")
+        while True:
+            rows += recs
+            if len(recs) < PAGE:
+                return rows
+            offset += PAGE
+            time.sleep(2)  # 放慢，避免被伺服器擋
+            recs, js = _get(key, offset, flt)
+    return []
 
 
 def main(dst):
     key = os.getenv("MOENV_API_KEY", "").strip()
     if not key:
         raise SystemExit("未設定 MOENV_API_KEY")
-    recs = fetch_all(key)
+    try:
+        recs = fetch_all(key)
+    except FetchError as e:
+        # 環境部伺服器暫時不穩：保留 repo 內既有清單，不讓 workflow 失敗
+        print(f"::warning::EMS_S_01 下載失敗（{e}），沿用既有 {dst}，下週會再自動更新")
+        return
     isair_vals = {}
     out = []
     for r in recs:
