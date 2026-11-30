@@ -33,9 +33,9 @@ class FetchError(Exception):
     pass
 
 
-def _get(key, offset, flt=None, tries=6):
+def _get(key, offset, flt=None, tries=6, limit=None):
     """單頁下載：伺服器不穩（逾時/拒絕連線/重設）時以遞增間隔重試（30、60、90…秒）。"""
-    params = dict(api_key=key, format="JSON", limit=PAGE, offset=offset)
+    params = dict(api_key=key, format="JSON", limit=limit or PAGE, offset=offset)
     if flt:
         params["filters"] = flt
     for i in range(tries):
@@ -53,30 +53,49 @@ def _get(key, offset, flt=None, tries=6):
     raise FetchError(f"offset={offset} 連續 {tries} 次失敗")
 
 
+def _isair(r):
+    return str(r.get("isair", r.get("IsAir", ""))).strip()
+
+
+def _paged(key, flt, page):
+    rows, offset = [], 0
+    while True:
+        recs, _ = _get(key, offset, flt, limit=page)
+        rows += recs
+        if len(recs) < page:
+            return rows
+        offset += page
+        if offset // page % 20 == 0:
+            print(f"  已下載 {len(rows)} 筆", flush=True)
+        time.sleep(1)
+
+
 def fetch_all(key):
-    """先嘗試伺服器端只取空污列管（約 2 萬筆、二十多頁）；不支援時才逐頁抓全部（約 45 萬筆）。"""
-    for flt in ("isair,EQ,Y", None):
-        rows, offset = [], 0
-        try:
-            recs, js = _get(key, 0, flt, tries=2 if flt else 6)
-        except FetchError:
-            if flt:
-                print(f"伺服器端篩選 {flt} 查詢失敗，改抓全部", file=sys.stderr)
+    """1) 先看第一頁 isair 實際用什麼值；2) 用伺服器端篩選只取空污列管；3) 不行才逐頁抓全部。"""
+    recs, js = _get(key, 0, None, limit=1000)
+    vals = {}
+    for r in recs:
+        vals[_isair(r)] = vals.get(_isair(r), 0) + 1
+    print(f"欄位：{list(recs[0].keys()) if recs else '（無資料）'}")
+    print(f"第一頁 isair 值分布：{vals}")
+    yes = [v for v in vals if v in YES] or ["Y"]
+    for v in dict.fromkeys(yes + ["Y", "是", "V", "1"]):
+        for field in ("isair", "IsAir"):
+            flt = f"{field},EQ,{v}"
+            try:
+                test, _ = _get(key, 0, flt, tries=2, limit=1000)
+            except FetchError:
                 continue
-            raise
-        if flt and (not recs or any(str(r.get("isair", r.get("IsAir", ""))).upper() != "Y" for r in recs[:50])):
-            print(f"伺服器端篩選 {flt} 無效，改抓全部", file=sys.stderr)
-            continue
-        print(f"篩選={flt}；欄位：{list(recs[0].keys()) if recs else '（無資料）'}；"
-              f"total={js.get('total') if isinstance(js, dict) else '?'}")
-        while True:
-            rows += recs
-            if len(recs) < PAGE:
-                return rows
-            offset += PAGE
-            time.sleep(2)  # 放慢，避免被伺服器擋
-            recs, js = _get(key, offset, flt)
-    return []
+            if test and all(_isair(r) == v for r in test):
+                print(f"伺服器端篩選 {flt} 有效（第一頁 {len(test)} 筆）")
+                return _paged(key, flt, 1000)
+            print(f"伺服器端篩選 {flt} 無效（回傳 {len(test)} 筆）")
+    print("伺服器端篩選皆無效，改逐頁下載全部（約 45 萬筆，較久）")
+    # 試較大頁面以減少請求數；伺服器若上限 1000 會自動以 1000 處理
+    big, _ = _get(key, 0, None, limit=5000)
+    page = max(len(big), 1)
+    print(f"每頁實際 {page} 筆")
+    return _paged(key, None, page)
 
 
 def main(dst):
